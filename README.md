@@ -194,12 +194,106 @@ polling `state.json` — it doesn't care which of the above wrote that file.
   the mutated mesh is really the one backing the on-screen actor) — flip
   it to `True` for future troubleshooting rather than re-adding prints
   from scratch.
-- **NEXT:** camera controls, section box, and click-interaction are still
-  unbuilt (explicitly out of scope for the live-motion checkpoint). Also
-  still open: reflecting a pause/target halt visually in the PyVista
-  window hasn't been separately exercised yet (it should work for free,
-  since `state.json` simply stops changing while paused — but hasn't been
-  watched end-to-end the way the motion checkpoint was).
+- **View cube / camera navigation widget (DONE):** one line added in
+  `main()` — `pl.add_camera_orientation_widget()`, right after
+  `pl = pv.Plotter()` and before `pl.show(...)`. This wraps VTK's
+  `vtkCameraOrientationWidget` (confirmed by reading the installed
+  PyVista 0.48.4 source directly, not just docs): a clickable corner
+  cube/axes indicator that snaps the camera to standard axis-aligned
+  views with an animated transition. Surveyed alternatives before
+  picking this: `add_orientation_widget`/`add_box_axes` are static
+  indicators only (no click-to-snap); `add_camera3d_widget` is a
+  drag-to-orbit widget (different interaction model, and needs
+  `vtk>=9.3.0`) — `add_camera_orientation_widget` was the only one
+  that's actually a "view cube." Confirmed additive-only: no changes to
+  `CE_Integrated_Cell_V3_0-6.py`/`run_twin_headless.py`/`advance()`, and
+  no change needed to the manual poll loop — the widget self-registers
+  (`widget.On()` at creation) against the renderer's existing interactor,
+  which is already live under `interactive_update=True` for manual
+  orbit/zoom, so it isn't timer-driven and doesn't touch the locked
+  `add_timer_event()`-avoidance pattern at all. Validated live,
+  side-by-side with `run_twin_headless.py` exactly like the motion
+  checkpoint: widget visible, click-to-snap confirmed working by
+  operator, live motion underneath unaffected. First of three planned
+  viewport features (view cube → selection → section box, per the
+  render roadmap below).
+- **Click-to-select (DONE):** `pl.enable_mesh_picking(callback=on_pick,
+  use_actor=True, left_clicking=True, show=True, style="wireframe",
+  color="cyan", show_message=False)` added in `main()`. Click a labeled
+  mesh → cyan wireframe highlight (PyVista's built-in `show=True`
+  overlay, added under a fixed reserved actor name each time, so it
+  replaces rather than accumulates — verified directly: repeated
+  `add_mesh(..., name=X)` calls leave exactly one actor under that
+  name) + `Selected: <name>` printed to terminal. No genealogy/on-screen
+  label/data panel (deferred to a future selection-tree pass, per
+  scope). Second of three planned viewport features (view cube →
+  selection → section box).
+  - **Identity/labeling:** every `pv_box`/`pv_quad`/`pv_line`/
+    `pv_sphere` helper (and the two static call sites that call
+    `pl.add_mesh` directly — the floor and fixture-table planes) gained
+    an optional `label=` kwarg. `pickable` is tied directly to whether a
+    label was given (`pickable=label is not None`), so unlabeled
+    geometry (floor, corner-post/peg trim, tilt cross-braces, module-jig
+    outline) is untouchable by the picker at the VTK level — a click
+    there hits nothing at all, rather than the callback having to filter
+    a miss after the fact. Naming scheme is dotted-path, matching the
+    twin's object model: `gantry.beam`/`.hoist`/`.hook`/`.columns[i]`,
+    `roller.panel`, `tilt.leaf`/`.hydraulics`/`.pins`/`.lift_panel`,
+    `robots.<name>.base/j1/upper_arm/elbow/forearm/tip/tool`, plus
+    static subsystems `rail_A`/`rail_B`, `atc_A_near`/`atc_A_far`/
+    `atc_B_near`/`atc_B_far`, `roller_frame`, `tilt_base`,
+    `fixture_table`, `runway_rail_neg`/`runway_rail_pos`,
+    `wall_panel[i]`. **Scope caveat:** ATC racks are one box each today
+    (no per-tool sub-geometry in the renderer yet, even though the twin's
+    object model has real tool identity per Pass 2) — clicking an ATC
+    resolves to rack-level granularity (e.g. `atc_A_near`), not
+    `atc_A_near.gripper`. Tool-level granularity needs per-tool geometry
+    added to the renderer first; out of scope here.
+  - **Real bug found and fixed during design, before implementation:**
+    the original plan keyed a reverse-lookup dict by `id(actor)`. Testing
+    (a direct repro, not just reasoning) showed this silently corrupts:
+    `Renderer.actors`/`Renderer._actors` is a thin view over VTK's live
+    prop collection (a `_PropCollection` wrapping `GetViewProps()`), not
+    a persistent Python dict of the exact objects `add_mesh()` returned.
+    Since most call sites here only keep the `mesh` return value (needed
+    for per-tick coordinate updates) and discard `actor`, nothing else
+    references that Python object — it gets garbage-collected, and a
+    later actor can get allocated at the same freed address, corrupting
+    an `id()`-keyed dict (repro: 10 registrations keyed by `id()`, only 5
+    survived a `gc.collect()` pass). **Fix:** key `_ACTOR_LABELS` by the
+    actor object itself, not `id(actor)` — using an object as a dict key
+    holds a strong reference to it, which both prevents the GC and
+    (confirmed via repro) makes a later independent fetch of the same
+    underlying actor resolve to the exact same Python object, so plain
+    dict lookup by the actor works reliably. Re-verified against the
+    real scene after the fix: all 49 expected labels survive a forced
+    `gc.collect()`, all 4 robots have all 7 parts, all 4 ATC racks
+    present — confirmed broken before the fix (dict-value dropout with
+    inconsistent per-robot/per-rack gaps matching the corruption pattern)
+    and clean after.
+  - **Operational note, not a code issue:** while validating this live
+    through a backgrounded/redirected process (not a real terminal),
+    `Selected: ...` prints didn't show up in the log at all until the
+    viewer was restarted with `python -u` — Python fully buffers stdout
+    when it isn't a tty, so short prints sit in the buffer indefinitely
+    under normal redirection. Irrelevant when the operator runs
+    `pyvista_render.py` directly in their own terminal (line-buffered
+    there), but worth knowing if a future session pipes/redirects its
+    output for automated checking.
+  - Validated live, side-by-side with `run_twin_headless.py` per the
+    same checkpoint pattern as the view cube: both validation gates
+    re-passed unchanged (this is pure `pyvista_render.py` work, doesn't
+    touch the twin/`advance()`/contract either way), then live —
+    clicking objects highlights + prints, clicking floor/background does
+    nothing, view cube and live motion both continue working alongside
+    picking.
+- **NEXT:** section box is the last of the three planned viewport
+  features (view cube → selection → section box). Also still open:
+  reflecting a pause/target halt visually in the PyVista window hasn't
+  been separately exercised yet (it should work for free, since
+  `state.json` simply stops changing while paused — but hasn't been
+  watched
+  end-to-end the way the motion checkpoint was).
 - Design reference for later polish pass: RoboDK-style viewport quality
   (dark gradient background, real per-face lighting, muted realistic
   materials, grid floor with reference dots, left-side object outliner) —
